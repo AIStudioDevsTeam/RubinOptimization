@@ -1,0 +1,246 @@
+// Rubin Optimization — Geode-мод для Geometry Dash 2.2
+// Кнопка "Rubin" в меню паузы открывает панель детализации:
+// от 100% (уровень как есть) до 0% (весь декор скрыт).
+// Твёрдые блоки, опасности и триггеры не трогаются — геймплей не ломается.
+
+#include <Geode/Geode.hpp>
+#include <Geode/modify/PauseLayer.hpp>
+#include <Geode/modify/PlayLayer.hpp>
+#include <Geode/ui/Popup.hpp>
+
+#include <algorithm>
+#include <unordered_set>
+
+using namespace geode::prelude;
+
+namespace rubin {
+
+    // GameObjectType в GD 2.2: 0 — Solid, 1 — Hazard, 2 — Decoration.
+    constexpr int kTypeDecoration = 2;
+
+    // Объекты, которые скрыл именно мод: их и возвращаем, когда детализацию подняли.
+    std::unordered_set<GameObject*> g_hiddenByMod;
+
+    int defaultDetail() {
+        return Mod::get()->getSettingValue<int>("default-detail");
+    }
+
+    int getDetail() {
+        return Mod::get()->getSavedValue<int>("detail", defaultDetail());
+    }
+
+    void setDetail(int value) {
+        Mod::get()->setSavedValue<int>("detail", std::clamp(value, 0, 100));
+    }
+
+    bool isDecoration(GameObject* obj) {
+        if (!obj || obj->isTrigger()) return false;
+        return static_cast<int>(obj->getType()) == kTypeDecoration;
+    }
+
+    // Стабильный "вес" декора в диапазоне 1..100.
+    // Декор с весом <= detail остаётся видимым, остальной скрывается.
+    // Вес зависит только от ID объекта, поэтому картинка не мерцает.
+    int weightOf(GameObject* obj) {
+        unsigned int h = static_cast<unsigned int>(obj->m_objectID) * 2654435761u;
+        h ^= h >> 13;
+        h *= 0x5bd1e995u;
+        h ^= h >> 15;
+        return static_cast<int>(h % 100u) + 1;
+    }
+
+    struct Stats {
+        int total = 0;
+        int hidden = 0;
+    };
+
+    Stats applyTo(PlayLayer* pl, int detail) {
+        Stats st;
+        if (!pl || !pl->m_objects) return st;
+
+        for (auto* obj : geode::cocos::CCArrayExt<GameObject*>(pl->m_objects)) {
+            if (!isDecoration(obj)) continue;
+            ++st.total;
+
+            bool hide = weightOf(obj) > detail;   // detail == 0 -> скрыт весь декор
+            if (hide) {
+                obj->setVisible(false);
+                g_hiddenByMod.insert(obj);
+                ++st.hidden;
+            } else if (g_hiddenByMod.erase(obj)) {
+                obj->setVisible(true);
+            }
+        }
+        return st;
+    }
+
+    void forget() {
+        g_hiddenByMod.clear();
+    }
+
+} // namespace rubin
+
+
+// ---------------------------------------------------------------------------
+// Панель "Rubin Optimization", открывается кнопкой из меню паузы
+// ---------------------------------------------------------------------------
+
+class RubinPopup : public geode::Popup<> {
+public:
+    static RubinPopup* create() {
+        auto ret = new RubinPopup();
+        if (ret->initAnchored(440.f, 280.f)) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+
+private:
+    int m_detail = 100;
+    cocos2d::CCLabelBMFont* m_valueLabel = nullptr;
+    cocos2d::CCLabelBMFont* m_statsLabel = nullptr;
+    cocos2d::CCLayerColor* m_barFill = nullptr;
+
+    bool setup() override {
+        this->setTitle("Rubin Optimization");
+        m_detail = rubin::getDetail();
+
+        const float cx = m_size.width / 2.f;
+
+        auto caption = cocos2d::CCLabelBMFont::create("Детализация уровня", "goldFont.fnt");
+        caption->setScale(0.5f);
+        caption->setPosition({cx, m_size.height - 62.f});
+        m_mainLayer->addChild(caption);
+
+        m_valueLabel = cocos2d::CCLabelBMFont::create("", "bigFont.fnt");
+        m_valueLabel->setScale(0.75f);
+        m_valueLabel->setPosition({cx, m_size.height - 98.f});
+        m_mainLayer->addChild(m_valueLabel);
+
+        // Шкала: подложка + заполнение
+        auto barBg = cocos2d::extension::CCScale9Sprite::create("GJ_square02.png");
+        barBg->setContentSize({360.f, 18.f});
+        barBg->setPosition({cx, m_size.height - 132.f});
+        m_mainLayer->addChild(barBg);
+
+        m_barFill = cocos2d::CCLayerColor::create({88, 200, 96, 255});
+        m_barFill->setAnchorPoint({0.f, 0.5f});
+        m_barFill->setPosition({cx - 180.f, m_size.height - 132.f});
+        m_mainLayer->addChild(m_barFill, 1);
+
+        auto menu = cocos2d::CCMenu::create();
+        menu->setPosition({0.f, 0.f});
+        m_mainLayer->addChild(menu);
+
+        // Пресеты детализации
+        const int presets[] = {100, 75, 50, 25, 0};
+        const char* presetNames[] = {"100%", "75%", "50%", "25%", "0%"};
+        for (int i = 0; i < 5; ++i) {
+            auto spr = ButtonSprite::create(presetNames[i], "bigFont.fnt", "GJ_button_04.png", 0.55f);
+            auto item = cocos2d::CCMenuItemSpriteExtra::create(
+                spr, this, menu_selector(RubinPopup::onPreset));
+            item->setTag(presets[i]);
+            item->setPosition({90.f + i * 65.f, m_size.height - 172.f});
+            menu->addChild(item);
+        }
+
+        // Скрыть весь декор / вернуть всё
+        auto hideAll = ButtonSprite::create("Скрыть весь декор", "bigFont.fnt", "GJ_button_06.png", 0.6f);
+        auto hideAllItem = cocos2d::CCMenuItemSpriteExtra::create(
+            hideAll, this, menu_selector(RubinPopup::onHideAll));
+        hideAllItem->setPosition({cx - 105.f, 84.f});
+        menu->addChild(hideAllItem);
+
+        auto restore = ButtonSprite::create("Вернуть всё", "bigFont.fnt", "GJ_button_02.png", 0.6f);
+        auto restoreItem = cocos2d::CCMenuItemSpriteExtra::create(
+            restore, this, menu_selector(RubinPopup::onRestoreAll));
+        restoreItem->setPosition({cx + 105.f, 84.f});
+        menu->addChild(restoreItem);
+
+        m_statsLabel = cocos2d::CCLabelBMFont::create("", "chatFont.fnt");
+        m_statsLabel->setScale(0.85f);
+        m_statsLabel->setPosition({cx, 54.f});
+        m_mainLayer->addChild(m_statsLabel);
+
+        this->refresh();
+        return true;
+    }
+
+    void refresh() {
+        rubin::setDetail(m_detail);
+
+        m_valueLabel->setString(fmt::format("{}%", m_detail).c_str());
+        m_barFill->setContentSize({360.f * (m_detail / 100.f), 18.f});
+
+        auto stats = rubin::applyTo(PlayLayer::get(), m_detail);
+        m_statsLabel->setString(
+            fmt::format("Скрыто {} из {} объектов декора", stats.hidden, stats.total).c_str());
+    }
+
+    void onPreset(cocos2d::CCObject* sender) {
+        m_detail = sender->getTag();
+        this->refresh();
+    }
+
+    void onHideAll(cocos2d::CCObject*) {
+        m_detail = 0;
+        this->refresh();
+    }
+
+    void onRestoreAll(cocos2d::CCObject*) {
+        m_detail = 100;
+        this->refresh();
+    }
+};
+
+
+// ---------------------------------------------------------------------------
+// Кнопка "Rubin" в меню паузы
+// ---------------------------------------------------------------------------
+
+class $modify(RubinPauseLayer, PauseLayer) {
+    void customSetup() {
+        PauseLayer::customSetup();
+
+        auto winSize = cocos2d::CCDirector::sharedDirector()->getWinSize();
+
+        auto spr = ButtonSprite::create("Rubin", "bigFont.fnt", "GJ_button_01.png", 0.8f);
+        auto btn = cocos2d::CCMenuItemSpriteExtra::create(
+            spr, this, menu_selector(RubinPauseLayer::onRubin));
+        btn->setID("rubin-optimization-button");
+
+        auto menu = cocos2d::CCMenu::create();
+        menu->setPosition({winSize.width - 78.f, 56.f});
+        menu->setID("rubin-optimization-menu");
+        menu->addChild(btn);
+
+        this->addChild(menu, 100);
+    }
+
+    void onRubin(cocos2d::CCObject*) {
+        RubinPopup::create()->show();
+    }
+};
+
+
+// ---------------------------------------------------------------------------
+// Применяем сохранённую детализацию при входе в уровень
+// ---------------------------------------------------------------------------
+
+class $modify(RubinPlayLayer, PlayLayer) {
+    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+
+        rubin::forget();
+        rubin::applyTo(this, rubin::getDetail());
+        return true;
+    }
+
+    // После рестарта объекты сбрасываются — применяем детализацию снова
+    void resetLevel() {
+        PlayLayer::resetLevel();
+        rubin::applyTo(this, rubin::getDetail());
+    }
+};
